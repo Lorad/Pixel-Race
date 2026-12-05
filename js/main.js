@@ -8,6 +8,7 @@
   const MAX_SPEED = 175, MAX_REVERSE = 45;
   const ACCEL = 135, BRAKE = 300, REV_ACCEL = 90;
   const CAR_RADIUS = 5.5;
+  const OFF_LIMIT = 24;        // so weit neben der Fahrbahn wird das Auto zurückgesetzt
 
   // Karosseriefarben für die 14 Startplätze
   const COLORS = ['#d8262c', '#2563d9', '#f2c21a', '#3bb143', '#f27a1a', '#8e44c9', '#e9e9ee',
@@ -25,13 +26,36 @@
     const g = track.grid[slot];
     const car = {
       slot, x: g.x, y: g.y, a: g.a, vx: 0, vy: 0, steer: 0,
+      slip: 0, grass: false, hit: 0, lastOn: nearest(g.x, g.y).i,
       input: { steer: 0, gas: 0, brake: 0 },
       gfx: Sprites.carFrames(COLORS[slot]),
     };
     cars.push(car);
     return car;
   }
+  // nächster Punkt der Mittellinie: { i: Sample-Index, d: Abstand }
+  function nearest(x, y) {
+    const S = track.samples;
+    let i = 0, best = 1e18;
+    for (let k = 0; k < S.length; k++) {
+      const dx = S[k].x - x, dy = S[k].y - y, d = dx * dx + dy * dy;
+      if (d < best) { best = d; i = k; }
+    }
+    return { i, d: Math.sqrt(best) };
+  }
   const player = addCar(0);
+
+  // Zu weit von der Fahrbahn weg -> zurück auf die Stelle, an der die Strecke verlassen wurde
+  function checkOffTrack(c) {
+    const n = nearest(c.x, c.y);
+    if (n.d <= track.HALF) { c.lastOn = n.i; return; }
+    const edge = Math.min(c.x, c.y, track.W - c.x, track.H - c.y);      // Abstand zum Kartenrand
+    if (n.d <= track.HALF + OFF_LIMIT && edge > 9) return;
+    const s = track.samples[c.lastOn];
+    c.x = s.x; c.y = s.y; c.a = Math.atan2(s.ty, s.tx);
+    c.vx = c.vy = 0; c.steer = 0;
+    if (c === player) Sfx.reset();
+  }
 
   const surfAt = (x, y) => {
     x |= 0; y |= 0;
@@ -72,11 +96,12 @@
 
     c.vx = fx * vf - fy * vl;
     c.vy = fy * vf + fx * vl;
+    c.slip = Math.abs(vl); c.grass = grass;
 
     const nx = c.x + c.vx * DT;
-    if (blocked(nx, c.y, c.a)) { c.vx *= -0.3; c.vy *= 0.8; } else c.x = nx;
+    if (blocked(nx, c.y, c.a)) { c.hit = Math.max(c.hit, Math.abs(c.vx)); c.vx *= -0.3; c.vy *= 0.8; } else c.x = nx;
     const ny = c.y + c.vy * DT;
-    if (blocked(c.x, ny, c.a)) { c.vy *= -0.3; c.vx *= 0.8; } else c.y = ny;
+    if (blocked(c.x, ny, c.a)) { c.hit = Math.max(c.hit, Math.abs(c.vy)); c.vy *= -0.3; c.vx *= 0.8; } else c.y = ny;
   }
 
   function collideCars() {
@@ -90,6 +115,7 @@
       if (!blocked(b.x + dx * push, b.y + dy * push, b.a)) { b.x += dx * push; b.y += dy * push; }
       const rel = (b.vx - a.vx) * dx + (b.vy - a.vy) * dy;
       if (rel < 0) {
+        a.hit = Math.max(a.hit, -rel); b.hit = Math.max(b.hit, -rel);
         const imp = rel * 0.8;
         a.vx += dx * imp; a.vy += dy * imp;
         b.vx -= dx * imp; b.vy -= dy * imp;
@@ -120,8 +146,8 @@
     player.input.gas = held.gas ? 1 : 0;
     player.input.brake = held.brake ? 1 : 0;
   }
-  const onPointer = e => { pointers.set(e.pointerId, zone(e.clientX, e.clientY)); refreshInput(); e.preventDefault(); };
-  const offPointer = e => { pointers.delete(e.pointerId); refreshInput(); };
+  const onPointer = e => { Sfx.unlock(); pointers.set(e.pointerId, zone(e.clientX, e.clientY)); refreshInput(); e.preventDefault(); };
+  const offPointer = e => { Sfx.unlock(); pointers.delete(e.pointerId); refreshInput(); };
   window.addEventListener('pointerdown', onPointer, { passive: false });
   window.addEventListener('pointermove', e => { if (pointers.has(e.pointerId)) onPointer(e); }, { passive: false });
   window.addEventListener('pointerup', offPointer);
@@ -137,7 +163,7 @@
   const onKey = down => e => {
     const k = KEYMAP[e.code];
     if (!k) return;
-    keys[k] = down; refreshInput(); e.preventDefault();
+    Sfx.unlock(); keys[k] = down; refreshInput(); e.preventDefault();
   };
   window.addEventListener('keydown', onKey(true));
   window.addEventListener('keyup', onKey(false));
@@ -218,15 +244,20 @@
     ctx.drawImage(track.over, -ox, -oy);
   }
 
-  let last = performance.now(), acc = 0;
+  let last = performance.now(), acc = 0, tick = 0;
   function frame(now) {
     const dt = Math.min(0.1, (now - last) / 1000);
     last = now; acc += dt;
     while (acc >= DT) {
       for (const c of cars) stepCar(c);
       collideCars();
+      if (++tick % 12 === 0) for (const c of cars) checkOffTrack(c);
       acc -= DT;
     }
+    const fwd = player.vx * Math.cos(player.a) + player.vy * Math.sin(player.a);
+    Sfx.update(fwd, MAX_SPEED, player.input.gas, player.slip, player.grass);
+    if (player.hit > 15) Sfx.hit(player.hit / MAX_SPEED);
+    for (const c of cars) c.hit = 0;
     render(dt);
     requestAnimationFrame(frame);
   }
