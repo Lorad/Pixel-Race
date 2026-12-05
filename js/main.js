@@ -9,6 +9,8 @@
   const ACCEL = 135, BRAKE = 300, REV_ACCEL = 90;
   const CAR_RADIUS = 5.5;
   const SKID_SLIP = 24;        // Quergeschwindigkeit, ab der die Reifen Spuren ziehen
+  const FUEL_RATE = 0.0055;    // Tankanteil pro Sekunde bei Vollgas (ein Tank reicht für etwa 8 Runden)
+  const LIMP_SPEED = 40;       // Tempo mit leerem Tank (reicht, um in die Box zu rollen)
   const EDGE_RESET = 13;       // Abstand zum Kartenrand: äußere (gestrichelte) Linie erreicht
 
   const track = Track.build();
@@ -25,6 +27,7 @@
       slot, x: g.x, y: g.y, a: g.a, vx: 0, vy: 0, steer: 0,
       slip: 0, grass: false, curb: false, braking: false, hit: 0, skid: false, wheels: null, lastOn: nearest(g.x, g.y).i,
       input: { steer: 0, gas: 0, brake: 0 },
+      fuel: 1, tyre: 'medium', wear: 0, pit: null,
       team: slot >> 1,
       // 7 Teams mit je 2 Autos: gleiche Teamfarbe, zweites Auto mit dunklen Streifen
       gfx: Sprites.carFrames(Track.TEAMS[slot >> 1], slot & 1 ? '#22232a' : '#f5f5f5'),
@@ -73,29 +76,37 @@
     let fx = Math.cos(c.a), fy = Math.sin(c.a);
     const speed = c.vx * fx + c.vy * fy;
     const sp = Math.abs(speed);
-    const yaw = c.steer * 3.2 * Math.min(1, sp / 45) * (1 - 0.32 * Math.min(1, sp / MAX_SPEED));
+    const g = Tyres.grip(c);               // Haftung: Mischung und Zustand der Reifen
+    const yaw = c.steer * 3.2 * Math.min(1, sp / 45) * (1 - (0.32 + (1 - g) * 0.5) * Math.min(1, sp / MAX_SPEED));
     c.a += yaw * DT * (speed >= 0 ? 1 : -1);
     fx = Math.cos(c.a); fy = Math.sin(c.a);
 
     let vf = c.vx * fx + c.vy * fy;        // Geschwindigkeit längs
     let vl = -c.vx * fy + c.vy * fx;       // Geschwindigkeit quer
     const grass = surfAt(c.x, c.y) === Track.SURF_GRASS;
-    const top = grass ? MAX_SPEED * 0.45 : MAX_SPEED;
+    let top = grass ? MAX_SPEED * 0.45 : MAX_SPEED * (1 + (g - 1) * 0.15);
+    if (c.fuel <= 0) top = Math.min(top, LIMP_SPEED);
 
-    if (inp.gas && vf < top) vf = Math.min(top, vf + ACCEL * (1 - 0.55 * Math.max(0, vf) / MAX_SPEED) * DT);
+    if (inp.gas && vf < top) vf = Math.min(top, vf + ACCEL * g * (1 - 0.55 * Math.max(0, vf) / MAX_SPEED) * DT);
     if (inp.brake) {
-      if (vf > 0) vf = Math.max(0, vf - BRAKE * DT);
+      if (vf > 0) vf = Math.max(0, vf - BRAKE * g * DT);
       else if (!inp.gas) vf = Math.max(-MAX_REVERSE, vf - REV_ACCEL * DT);
     }
     if (!inp.gas && !inp.brake) vf -= Math.sign(vf) * Math.min(Math.abs(vf), 35 * DT);   // ausrollen
     if (vf > top) vf -= (vf - top) * Math.min(1, 3.5 * DT);                              // Gras bremst
-    vl *= Math.exp(-(grass ? 4 : 9) * DT);                                               // Seitenhaftung
+    vl *= Math.exp(-(grass ? 4 : 9 * g) * DT);                                             // Seitenhaftung
 
     c.vx = fx * vf - fy * vl;
     c.vy = fy * vf + fx * vl;
     c.slip = Math.abs(vl); c.grass = grass;
     c.braking = inp.brake > 0 && vf > 40;
     c.skid = !grass && (c.slip > SKID_SLIP || c.braking);                    // starke Kurve oder Bremsen
+
+    // Verbrauch und Reifenabnutzung
+    const r = Math.min(1, Math.abs(vf) / MAX_SPEED);
+    if (inp.gas) c.fuel = Math.max(0, c.fuel - FUEL_RATE * (0.5 + 0.5 * r) * DT);
+    c.wear = Math.min(1, c.wear + Tyres.wearPerSecond(c, { r, slip: c.slip, gas: inp.gas > 0, braking: c.braking, grass }) * DT);
+
     const wx = fx * 5, wy = fy * 5, sx = -fy * 4, sy = fx * 4;                // steht ein Rad auf dem Curb?
     c.curb = surfAt(c.x, c.y) === Track.SURF_CURB ||
       surfAt(c.x + wx + sx, c.y + wy + sy) === Track.SURF_CURB || surfAt(c.x + wx - sx, c.y + wy - sy) === Track.SURF_CURB ||
@@ -141,7 +152,7 @@
     for (let i = 0; i < cars.length; i++) for (let j = i + 1; j < cars.length; j++) {
       const a = cars[i], b = cars[j];
       let dx = b.x - a.x, dy = b.y - a.y, d = Math.hypot(dx, dy);
-      if (d >= CAR_RADIUS * 2 || d === 0) continue;
+      if (d >= CAR_RADIUS * 2 || d === 0 || a.pit || b.pit) continue;
       dx /= d; dy /= d;
       const push = (CAR_RADIUS * 2 - d) / 2;
       if (!blocked(a.x - dx * push, a.y - dy * push, a.a)) { a.x -= dx * push; a.y -= dy * push; }
@@ -160,7 +171,7 @@
   const held = { left: false, right: false, gas: false, brake: false };
   const keys = { left: false, right: false, gas: false, brake: false };
   const pointers = new Map();
-  const view = { w: 0, h: 0, portrait: false, splitSteer: 0, splitPedal: 0 };
+  const view = { w: 0, h: 0, px: 1, portrait: false, splitSteer: 0, splitPedal: 0 };
   const btn = {};
   ['left', 'right', 'brake', 'gas'].forEach(n => { btn[n] = document.getElementById('btn-' + n); });
 
@@ -179,7 +190,19 @@
     player.input.gas = held.gas ? 1 : 0;
     player.input.brake = held.brake ? 1 : 0;
   }
-  const onPointer = e => { Sfx.unlock(); pointers.set(e.pointerId, zone(e.clientX, e.clientY)); refreshInput(); e.preventDefault(); };
+  const choosing = () => player.pit && player.pit.phase === 'choose';
+  // Tippen auf die Reifenwahl während des Boxenstopps
+  function pickTyre(e) {
+    const lx = view.portrait ? e.clientY : e.clientX, ly = view.portrait ? window.innerWidth - e.clientX : e.clientY;
+    const key = Hud.menuHit(canvas.width, lx / view.px, ly / view.px);
+    if (key) Pit.choose(player, key);
+  }
+  const onPointer = e => {
+    Sfx.unlock();
+    if (e.type === 'pointerdown' && choosing()) pickTyre(e);
+    else { pointers.set(e.pointerId, zone(e.clientX, e.clientY)); refreshInput(); }
+    e.preventDefault();
+  };
   const offPointer = e => { Sfx.unlock(); pointers.delete(e.pointerId); refreshInput(); };
   window.addEventListener('pointerdown', onPointer, { passive: false });
   window.addEventListener('pointermove', e => { if (pointers.has(e.pointerId)) onPointer(e); }, { passive: false });
@@ -194,6 +217,7 @@
     ArrowUp: 'gas', KeyW: 'gas', ArrowDown: 'brake', KeyS: 'brake', Space: 'brake',
   };
   const onKey = down => e => {
+    if (down && choosing() && /^Digit[1-4]$/.test(e.code)) Pit.choose(player, Tyres.ORDER[e.code[5] - 1]);   // Reifenwahl: 1-4
     const k = KEYMAP[e.code];
     if (!k) return;
     Sfx.unlock(); keys[k] = down; refreshInput(); e.preventDefault();
@@ -239,6 +263,7 @@
     canvas.style.width = canvas.width * scale / dpr + 'px';
     canvas.style.height = canvas.height * scale / dpr + 'px';
     ctx.imageSmoothingEnabled = false;
+    view.px = scale / dpr;                         // CSS-Pixel je Spiel-Pixel
 
     const u = view.h / 100;
     const place = (el, x, w, h) => {
@@ -278,6 +303,8 @@
       ctx.drawImage(c.gfx[pass], f * F, 0, F, F, Math.round(c.x) - ox - F / 2 + o, Math.round(c.y) - oy - F / 2 + o, F, F);
     }
     ctx.drawImage(track.over, -ox, -oy);
+    Hud.draw(ctx, cw, ch, player, performance.now() / 1000);
+    root.classList.toggle('pit', !!player.pit);        // Fahrtasten im Boxenstopp ausblenden
   }
 
   let last = performance.now(), acc = 0, tick = 0;
@@ -285,13 +312,20 @@
     const dt = Math.min(0.1, (now - last) / 1000);
     last = now; acc += dt;
     while (acc >= DT) {
-      for (const c of cars) { stepCar(c); layMarks(c); }
+      for (const c of cars) {
+        if (c.pit) {
+          Pit.update(c, DT, track);
+          if (c !== player && c.pit && c.pit.phase === 'choose') Pit.choose(c, c.tyre);
+        } else { stepCar(c); Pit.tryEnter(c, track); }
+        layMarks(c);
+      }
       collideCars();
       if (++tick % 12 === 0) for (const c of cars) checkOffTrack(c);
       acc -= DT;
     }
     const fwd = player.vx * Math.cos(player.a) + player.vy * Math.sin(player.a);
-    Sfx.update({ speed: fwd, max: MAX_SPEED, gas: player.input.gas > 0, braking: player.braking,
+    const gas = player.pit ? player.pit.phase === 'out' : player.input.gas > 0 && player.fuel > 0;
+    Sfx.update({ speed: fwd, max: MAX_SPEED, gas, braking: player.braking,
       slip: player.slip, grass: player.grass, curb: player.curb });
     if (player.hit > 15) Sfx.hit(player.hit / MAX_SPEED);
     for (const c of cars) c.hit = 0;

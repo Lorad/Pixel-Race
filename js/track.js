@@ -170,7 +170,8 @@ const Track = (() => {
 
     // ---------- Boxengasse (schmale Fahrbahn, mündet in die Zielgerade) ----------
     const pitD2 = new Float32Array(W * H).fill(1e9);
-    for (const s of spline(PIT_PTS, false)) {
+    const pitPath = spline(PIT_PTS, false);
+    for (const s of pitPath) {
       const r = PIT_HALF + 4;
       for (let y = Math.floor(s.y - r); y <= Math.ceil(s.y + r); y++)
         for (let x = Math.floor(s.x - r); x <= Math.ceil(s.x + r); x++) {
@@ -352,8 +353,15 @@ const Track = (() => {
       c.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(buf.buffer), W, H), 0, 0);
       return c;
     };
-    return { W, H, HALF, base: toCanvas(base), over: toCanvas(over), surf, samples, grid };
+    // Boxengasse für den Autopiloten: Verlauf, Einfahrtsbereich und die Stellplätze der 7 Teams
+    const pit = {
+      path: pitPath, half: PIT_HALF, laneY: PIT_Y,
+      entryFrom: pitPath.findIndex(s => s.y >= 513),
+      entryTo: pitPath.findIndex(s => s.x <= 545),
+      boxes: TEAMS.map((_, t) => ({ x: PIT_BOX_X + t * PIT_BOX_W + PIT_BOX_W / 2, y: boxTop + 10 })),
+    };
+    return { W, H, HALF, base: toCanvas(base), over: toCanvas(over), surf, samples, grid, pit };
   }
 
-  return { build, TEAMS, SURF_GRASS, SURF_ROAD, SURF_SOLID, SURF_CURB };
+  return { build, spline, TEAMS, SURF_GRASS, SURF_ROAD, SURF_SOLID, SURF_CURB };
 })();
