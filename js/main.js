@@ -8,7 +8,8 @@
   const MAX_SPEED = 175, MAX_REVERSE = 45;
   const ACCEL = 135, BRAKE = 300, REV_ACCEL = 90;
   const CAR_RADIUS = 5.5;
-  const OFF_LIMIT = 24;        // so weit neben der Fahrbahn wird das Auto zurückgesetzt
+  const SKID_SLIP = 24;        // Quergeschwindigkeit, ab der die Reifen Spuren ziehen
+  const EDGE_RESET = 13;       // Abstand zum Kartenrand: äußere (gestrichelte) Linie erreicht
 
   // Karosseriefarben für die 14 Startplätze
   const COLORS = ['#d8262c', '#2563d9', '#f2c21a', '#3bb143', '#f27a1a', '#8e44c9', '#e9e9ee',
@@ -26,7 +27,7 @@
     const g = track.grid[slot];
     const car = {
       slot, x: g.x, y: g.y, a: g.a, vx: 0, vy: 0, steer: 0,
-      slip: 0, grass: false, hit: 0, lastOn: nearest(g.x, g.y).i,
+      slip: 0, grass: false, hit: 0, skid: false, wheels: null, lastOn: nearest(g.x, g.y).i,
       input: { steer: 0, gas: 0, brake: 0 },
       gfx: Sprites.carFrames(COLORS[slot]),
     };
@@ -45,15 +46,13 @@
   }
   const player = addCar(0);
 
-  // Zu weit von der Fahrbahn weg -> zurück auf die Stelle, an der die Strecke verlassen wurde
+  // Äußere Linie am Kartenrand getroffen -> zurück auf die Stelle, an der die Strecke verlassen wurde
   function checkOffTrack(c) {
-    const n = nearest(c.x, c.y);
-    if (n.d <= track.HALF) { c.lastOn = n.i; return; }
-    const edge = Math.min(c.x, c.y, track.W - c.x, track.H - c.y);      // Abstand zum Kartenrand
-    if (n.d <= track.HALF + OFF_LIMIT && edge > 9) return;
+    if (surfAt(c.x, c.y) === Track.SURF_ROAD) { c.lastOn = nearest(c.x, c.y).i; return; }
+    if (Math.min(c.x, c.y, track.W - c.x, track.H - c.y) > EDGE_RESET) return;
     const s = track.samples[c.lastOn];
     c.x = s.x; c.y = s.y; c.a = Math.atan2(s.ty, s.tx);
-    c.vx = c.vy = 0; c.steer = 0;
+    c.vx = c.vy = 0; c.steer = 0; c.wheels = null;
     if (c === player) Sfx.reset();
   }
 
@@ -97,11 +96,41 @@
     c.vx = fx * vf - fy * vl;
     c.vy = fy * vf + fx * vl;
     c.slip = Math.abs(vl); c.grass = grass;
+    c.skid = !grass && (c.slip > SKID_SLIP || (inp.brake > 0 && vf > 40));   // starke Kurve oder Bremsen
 
     const nx = c.x + c.vx * DT;
     if (blocked(nx, c.y, c.a)) { c.hit = Math.max(c.hit, Math.abs(c.vx)); c.vx *= -0.3; c.vy *= 0.8; } else c.x = nx;
     const ny = c.y + c.vy * DT;
     if (blocked(c.x, ny, c.a)) { c.hit = Math.max(c.hit, Math.abs(c.vy)); c.vy *= -0.3; c.vx *= 0.8; } else c.y = ny;
+  }
+
+  // ---------- Reifenspuren ----------
+  // Eigene Ebene zwischen Strecke und Autos. Ein Ringpuffer merkt sich die
+  // gesetzten Pixel und löscht die ältesten wieder, damit die Strecke nicht zuläuft.
+  const marks = document.createElement('canvas');
+  marks.width = track.W; marks.height = track.H;
+  const mctx = marks.getContext('2d');
+  mctx.fillStyle = '#1f2026';
+  const MARK_MAX = 30000, markBuf = new Int16Array(MARK_MAX * 2);
+  let markCount = 0;
+  function markPixel(x, y) {
+    if (surfAt(x, y) !== Track.SURF_ROAD) return;
+    const k = (markCount % MARK_MAX) * 2;
+    if (markCount >= MARK_MAX) mctx.clearRect(markBuf[k], markBuf[k + 1], 1, 1);
+    markBuf[k] = x; markBuf[k + 1] = y; markCount++;
+    mctx.fillRect(x, y, 1, 1);
+  }
+  function layMarks(c) {
+    if (!c.skid) { c.wheels = null; return; }
+    const fx = Math.cos(c.a), fy = Math.sin(c.a);
+    const w = [c.x - fx * 5 + fy * 4, c.y - fy * 5 - fx * 4, c.x - fx * 5 - fy * 4, c.y - fy * 5 + fx * 4];  // Hinterräder
+    const p = c.wheels || w;
+    for (let i = 0; i < 4; i += 2) {
+      const dx = w[i] - p[i], dy = w[i + 1] - p[i + 1];
+      const n = Math.max(1, Math.ceil(Math.max(Math.abs(dx), Math.abs(dy))));
+      for (let s = 1; s <= n; s++) markPixel(Math.floor(p[i] + dx * s / n), Math.floor(p[i + 1] + dy * s / n));
+    }
+    c.wheels = w;
   }
 
   function collideCars() {
@@ -235,6 +264,9 @@
     ctx.fillStyle = '#5d9a43';
     ctx.fillRect(0, 0, cw, ch);
     ctx.drawImage(track.base, -ox, -oy);
+    ctx.globalAlpha = 0.4;
+    ctx.drawImage(marks, -ox, -oy);
+    ctx.globalAlpha = 1;
     const F = Sprites.FRAME, N = Sprites.ANGLES;
     for (const pass of ['shadow', 'atlas']) for (const c of cars) {
       const f = ((Math.round(c.a / (2 * Math.PI) * N) % N) + N) % N;
@@ -249,13 +281,13 @@
     const dt = Math.min(0.1, (now - last) / 1000);
     last = now; acc += dt;
     while (acc >= DT) {
-      for (const c of cars) stepCar(c);
+      for (const c of cars) { stepCar(c); layMarks(c); }
       collideCars();
       if (++tick % 12 === 0) for (const c of cars) checkOffTrack(c);
       acc -= DT;
     }
     const fwd = player.vx * Math.cos(player.a) + player.vy * Math.sin(player.a);
-    Sfx.update(fwd, MAX_SPEED, player.input.gas, player.slip, player.grass);
+    Sfx.update(fwd, MAX_SPEED, player.input.gas, player.skid ? Math.max(player.slip, 50) : player.slip, player.grass);
     if (player.hit > 15) Sfx.hit(player.hit / MAX_SPEED);
     for (const c of cars) c.hit = 0;
     render(dt);
@@ -263,5 +295,5 @@
   }
   requestAnimationFrame(frame);
 
-  window.PixelRace = { track, cars, addCar, player, MAX_CARS };
+  window.PixelRace = { track, cars, addCar, player, marks, MAX_CARS };
 })();
