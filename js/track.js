@@ -6,10 +6,10 @@
  * surf-Map (0 = Gras, 1 = Straße, 2 = Hindernis) und 14 Startplätze.
  */
 const Track = (() => {
-  const W = 750, H = 535;      // Weltgröße in Pixeln
+  const W = 750, H = 590;      // Weltgröße in Pixeln
   const HALF = 24;             // halbe Streckenbreite
   const STEP = 1.5;            // Abstand der Mittellinien-Samples
-  const SURF_GRASS = 0, SURF_ROAD = 1, SURF_SOLID = 2;
+  const SURF_GRASS = 0, SURF_ROAD = 1, SURF_SOLID = 2, SURF_CURB = 3;
 
   // Kontrollpunkte der Mittellinie (in Fahrtrichtung), Weltkoordinaten * 2
   const PTS = [
@@ -28,6 +28,14 @@ const Track = (() => {
   ].map(p => [p[0] / 2, p[1] / 2]);
 
   const START_X = 300, START_Y = 481;   // Start-/Ziellinie (Fahrtrichtung: links)
+
+  // Boxengasse unterhalb der Zielgeraden: Einfahrt rechts, Ausfahrt links
+  const PIT_HALF = 10, PIT_Y = 527;
+  const PIT_PTS = [[628, 489], [602, 496], [576, 512], [550, 524], [522, PIT_Y],
+    [240, PIT_Y], [212, 524], [186, 512], [160, 496], [134, 489]];
+  const PIT_BOX_X = 262, PIT_BOX_W = 34;          // 7 Boxen nebeneinander
+  // 7 Teams (je 2 Autos); Team 0 hat die Box direkt hinter der Ziellinie
+  const TEAMS = ['#d8262c', '#2563d9', '#f2c21a', '#3bb143', '#f27a1a', '#8e44c9', '#20b8c4'];
 
   // ---------- Farben ----------
   const C = (r, g, b) => (0xff000000 | (b << 16) | (g << 8) | r) >>> 0;
@@ -50,12 +58,15 @@ const Track = (() => {
     return ((n ^ (n >>> 16)) >>> 0) / 4294967296;
   }
 
-  // ---------- Mittellinie (zentripetaler Catmull-Rom-Spline) ----------
-  function centerline() {
-    const n = PTS.length, dense = [];
+  // ---------- Zentripetaler Catmull-Rom-Spline, gleichmäßig nach Bogenlänge abgetastet ----------
+  function spline(pts, closed) {
+    const n = pts.length, dense = [];
     const knot = (a, b) => Math.sqrt(Math.hypot(b[0] - a[0], b[1] - a[1]));
-    for (let i = 0; i < n; i++) {
-      const p0 = PTS[(i + n - 1) % n], p1 = PTS[i], p2 = PTS[(i + 1) % n], p3 = PTS[(i + 2) % n];
+    const mirror = (a, b) => [2 * a[0] - b[0], 2 * a[1] - b[1]];
+    const at = i => closed ? pts[(i + n) % n]
+      : i < 0 ? mirror(pts[0], pts[1]) : i >= n ? mirror(pts[n - 1], pts[n - 2]) : pts[i];
+    for (let i = 0; i < (closed ? n : n - 1); i++) {
+      const p0 = at(i - 1), p1 = at(i), p2 = at(i + 1), p3 = at(i + 2);
       const t0 = 0, t1 = t0 + knot(p0, p1), t2 = t1 + knot(p1, p2), t3 = t2 + knot(p2, p3);
       for (let s = 0; s < 24; s++) {
         const t = t1 + (t2 - t1) * s / 24, pt = [0, 0];
@@ -70,10 +81,10 @@ const Track = (() => {
         dense.push(pt);
       }
     }
-    // gleichmäßig nach Bogenlänge neu abtasten
+    if (!closed) dense.push(pts[n - 1]);
     const out = [];
     let carry = 0;
-    for (let i = 0; i < dense.length; i++) {
+    for (let i = 0; i < (closed ? dense.length : dense.length - 1); i++) {
       const a = dense[i], b = dense[(i + 1) % dense.length];
       const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
       let d = carry;
@@ -83,6 +94,12 @@ const Track = (() => {
       }
       carry = d - len;
     }
+    return out;
+  }
+
+  // Mittellinie der Strecke mit Fahrtrichtung und Curb-Seite je Sample
+  function centerline() {
+    const out = spline(PTS, true);
     const m = out.length;
     for (let i = 0; i < m; i++) {
       const p = out[(i + m - 1) % m], q = out[(i + 1) % m];
@@ -144,11 +161,32 @@ const Track = (() => {
         const s = samples[near[p]];
         const side = s.tx * (y + 0.5 - s.y) - s.ty * (x + 0.5 - s.x) > 0 ? 1 : -1;
         if (s.curb === side) {
-          sf = SURF_ROAD;
+          sf = SURF_CURB;
           col = (Math.floor(near[p] * STEP / 5) & 1) ? COL.curbR : COL.curbW;
         } else if (d <= HALF + 2.5) { sf = SURF_ROAD; col = COL.sand; }
       }
       base[p] = col; surf[p] = sf;
+    }
+
+    // ---------- Boxengasse (schmale Fahrbahn, mündet in die Zielgerade) ----------
+    const pitD2 = new Float32Array(W * H).fill(1e9);
+    for (const s of spline(PIT_PTS, false)) {
+      const r = PIT_HALF + 4;
+      for (let y = Math.floor(s.y - r); y <= Math.ceil(s.y + r); y++)
+        for (let x = Math.floor(s.x - r); x <= Math.ceil(s.x + r); x++) {
+          const dx = x + 0.5 - s.x, dy = y + 0.5 - s.y, p = y * W + x;
+          if (dx * dx + dy * dy < pitD2[p]) pitD2[p] = dx * dx + dy * dy;
+        }
+    }
+    for (let p = 0; p < W * H; p++) {
+      const pd = Math.sqrt(pitD2[p]), d = Math.sqrt(dist2[p]);
+      if (pd > PIT_HALF + 2 || d <= HALF - 4) continue;          // Hauptfahrbahn bleibt unverändert
+      const x = p % W, y = (p / W) | 0, r = rnd(x, y);
+      if (pd <= PIT_HALF) {
+        surf[p] = SURF_ROAD;
+        base[p] = (pd > PIT_HALF - 2.3 && pd <= PIT_HALF - 1 && d > HALF + 2.5) ? COL.line
+          : r < 0.06 ? COL.roadD : r > 0.95 ? COL.roadL : COL.road;
+      } else if (surf[p] === SURF_GRASS) base[p] = COL.sand;
     }
 
     // ---------- Zeichenhelfer ----------
@@ -170,7 +208,7 @@ const Track = (() => {
     for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
       const e = Math.min(x, y, W - 1 - x, H - 1 - y);
       if (e < 3) surf[y * W + x] = SURF_SOLID;
-      if (e <= 8 && surf[y * W + x] !== SURF_ROAD) {
+      if (e <= 8 && surf[y * W + x] === SURF_GRASS) {
         const along = (y === e || y === H - 1 - e) ? x : y;
         base[y * W + x] = (e === 5 || e === 6) && (along % 14) < 8 ? COL.line : COL.grassD;
       }
@@ -194,6 +232,24 @@ const Track = (() => {
       for (let dy = -7; dy <= 7; dy++) put(base, gx - 12, gy + dy, COL.line);
       for (let dx = 0; dx < 4; dx++) { put(base, gx - 12 + dx, gy - 7, COL.line); put(base, gx - 12 + dx, gy + 7, COL.line); }
     }
+
+    // 7 Boxen mit Garagen unterhalb der Boxengasse
+    const boxTop = PIT_Y + PIT_HALF, boxBottom = boxTop + 20, garageH = 20;
+    for (let t = 0; t < TEAMS.length; t++) {
+      const bx = PIT_BOX_X + t * PIT_BOX_W, team = hex(TEAMS[t]);
+      for (let y = boxTop; y < boxBottom; y++) for (let x = bx; x < bx + PIT_BOX_W; x++) {
+        const r = rnd(x, y), edge = x === bx || x === bx + PIT_BOX_W - 1;
+        put(base, x, y, edge ? COL.line : y >= boxBottom - 3 ? team
+          : r < 0.06 ? COL.roadD : r > 0.95 ? COL.roadL : COL.road);
+        surf[y * W + x] = SURF_ROAD;
+      }
+    }
+    // Boxenmauer zwischen Zielgerade und Boxengasse
+    for (let x = PIT_BOX_X - 10; x < PIT_BOX_X + TEAMS.length * PIT_BOX_W + 10; x++) {
+      put(base, x, 509, hex('#dfe2e6')); put(base, x, 510, hex('#b9bec5')); put(base, x, 511, hex('#7c828a'));
+      darken(x + 1, 512, 0.8);
+    }
+    solid(PIT_BOX_X - 10, 509, TEAMS.length * PIT_BOX_W + 20, 3);
 
     // ---------- Deko ----------
     function building(x, y, w, h) {
@@ -271,7 +327,10 @@ const Track = (() => {
     building(530, 34, 36, 26);
     building(655, 200, 18, 30);        // Insel oben rechts
     building(100, 364, 70, 66);        // Insel unten links
-    building(398, 402, 132, 46);       // Boxengebäude
+    building(398, 402, 132, 46);       // Haupttribüne
+    building(PIT_BOX_X, boxBottom, TEAMS.length * PIT_BOX_W, garageH);   // Garagen
+    for (let t = 0; t < TEAMS.length; t++) for (let y = 0; y < 4; y++) for (let x = 4; x < PIT_BOX_W - 4; x++)
+      put(base, PIT_BOX_X + t * PIT_BOX_W + x, boxBottom + y, y === 3 ? hex('#4c5159') : hex(TEAMS[t]));
     barrier(192, 126, 16, 46);
     barrier(254, 292, 10, 30);
     barrier(657, 100, 10, 24);
@@ -281,10 +340,11 @@ const Track = (() => {
     tyres(424, 388, 9);
 
     [[42, 35], [237, 40], [557, 132], [275, 195], [582, 237], [205, 287], [197, 387],
-     [510, 357], [712, 362], [45, 487], [724, 510], [714, 26], [120, 196], [437, 222],
+     [510, 357], [712, 362], [45, 487], [724, 510], [60, 556], [690, 560], [664, 522], [140, 560], [714, 26], [120, 196], [437, 222],
      [663, 150], [662, 334], [470, 262], [600, 26]].forEach(p => palm(p[0], p[1]));
     [[112, 22], [126, 22], [140, 22], [154, 22], [168, 22], [182, 22], [18, 208], [18, 222],
-     [18, 236], [18, 250], [580, 30], [625, 336]].forEach(p => bush(p[0], p[1]));
+     [18, 236], [18, 250], [580, 30], [625, 336], [540, 566], [554, 566], [568, 566], [582, 566],
+     [196, 566], [210, 566], [224, 566]].forEach(p => bush(p[0], p[1]));
 
     const toCanvas = buf => {
       const c = document.createElement('canvas');
@@ -295,5 +355,5 @@ const Track = (() => {
     return { W, H, HALF, base: toCanvas(base), over: toCanvas(over), surf, samples, grid };
   }
 
-  return { build, SURF_GRASS, SURF_ROAD, SURF_SOLID };
+  return { build, TEAMS, SURF_GRASS, SURF_ROAD, SURF_SOLID, SURF_CURB };
 })();

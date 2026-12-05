@@ -11,10 +11,6 @@
   const SKID_SLIP = 24;        // Quergeschwindigkeit, ab der die Reifen Spuren ziehen
   const EDGE_RESET = 13;       // Abstand zum Kartenrand: äußere (gestrichelte) Linie erreicht
 
-  // Karosseriefarben für die 14 Startplätze
-  const COLORS = ['#d8262c', '#2563d9', '#f2c21a', '#3bb143', '#f27a1a', '#8e44c9', '#e9e9ee',
-    '#20b8c4', '#e0559c', '#3a3f4a', '#8fd0f5', '#7a4a2a', '#b4d334', '#1f8a70'];
-
   const track = Track.build();
   const root = document.getElementById('game');
   const canvas = document.getElementById('screen');
@@ -27,9 +23,11 @@
     const g = track.grid[slot];
     const car = {
       slot, x: g.x, y: g.y, a: g.a, vx: 0, vy: 0, steer: 0,
-      slip: 0, grass: false, hit: 0, skid: false, wheels: null, lastOn: nearest(g.x, g.y).i,
+      slip: 0, grass: false, curb: false, braking: false, hit: 0, skid: false, wheels: null, lastOn: nearest(g.x, g.y).i,
       input: { steer: 0, gas: 0, brake: 0 },
-      gfx: Sprites.carFrames(COLORS[slot]),
+      team: slot >> 1,
+      // 7 Teams mit je 2 Autos: gleiche Teamfarbe, zweites Auto mit dunklen Streifen
+      gfx: Sprites.carFrames(Track.TEAMS[slot >> 1], slot & 1 ? '#22232a' : '#f5f5f5'),
     };
     cars.push(car);
     return car;
@@ -48,7 +46,7 @@
 
   // Äußere Linie am Kartenrand getroffen -> zurück auf die Stelle, an der die Strecke verlassen wurde
   function checkOffTrack(c) {
-    if (surfAt(c.x, c.y) === Track.SURF_ROAD) { c.lastOn = nearest(c.x, c.y).i; return; }
+    if (surfAt(c.x, c.y) !== Track.SURF_GRASS) { c.lastOn = nearest(c.x, c.y).i; return; }
     if (Math.min(c.x, c.y, track.W - c.x, track.H - c.y) > EDGE_RESET) return;
     const s = track.samples[c.lastOn];
     c.x = s.x; c.y = s.y; c.a = Math.atan2(s.ty, s.tx);
@@ -96,7 +94,12 @@
     c.vx = fx * vf - fy * vl;
     c.vy = fy * vf + fx * vl;
     c.slip = Math.abs(vl); c.grass = grass;
-    c.skid = !grass && (c.slip > SKID_SLIP || (inp.brake > 0 && vf > 40));   // starke Kurve oder Bremsen
+    c.braking = inp.brake > 0 && vf > 40;
+    c.skid = !grass && (c.slip > SKID_SLIP || c.braking);                    // starke Kurve oder Bremsen
+    const wx = fx * 5, wy = fy * 5, sx = -fy * 4, sy = fx * 4;                // steht ein Rad auf dem Curb?
+    c.curb = surfAt(c.x, c.y) === Track.SURF_CURB ||
+      surfAt(c.x + wx + sx, c.y + wy + sy) === Track.SURF_CURB || surfAt(c.x + wx - sx, c.y + wy - sy) === Track.SURF_CURB ||
+      surfAt(c.x - wx + sx, c.y - wy + sy) === Track.SURF_CURB || surfAt(c.x - wx - sx, c.y - wy - sy) === Track.SURF_CURB;
 
     const nx = c.x + c.vx * DT;
     if (blocked(nx, c.y, c.a)) { c.hit = Math.max(c.hit, Math.abs(c.vx)); c.vx *= -0.3; c.vy *= 0.8; } else c.x = nx;
@@ -114,7 +117,8 @@
   const MARK_MAX = 30000, markBuf = new Int16Array(MARK_MAX * 2);
   let markCount = 0;
   function markPixel(x, y) {
-    if (surfAt(x, y) !== Track.SURF_ROAD) return;
+    const sf = surfAt(x, y);
+    if (sf !== Track.SURF_ROAD && sf !== Track.SURF_CURB) return;
     const k = (markCount % MARK_MAX) * 2;
     if (markCount >= MARK_MAX) mctx.clearRect(markBuf[k], markBuf[k + 1], 1, 1);
     markBuf[k] = x; markBuf[k + 1] = y; markCount++;
@@ -287,7 +291,8 @@
       acc -= DT;
     }
     const fwd = player.vx * Math.cos(player.a) + player.vy * Math.sin(player.a);
-    Sfx.update(fwd, MAX_SPEED, player.input.gas, player.skid ? Math.max(player.slip, 50) : player.slip, player.grass);
+    Sfx.update({ speed: fwd, max: MAX_SPEED, gas: player.input.gas > 0, braking: player.braking,
+      slip: player.slip, grass: player.grass, curb: player.curb });
     if (player.hit > 15) Sfx.hit(player.hit / MAX_SPEED);
     for (const c of cars) c.hit = 0;
     render(dt);
